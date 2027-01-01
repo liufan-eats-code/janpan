@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-R17 (OPPO Reno, sdm670, 4.9.337) nova 模式 SUSFS reject 收尾修复，幂等。
-1) 补回 fs/namespace.c 被 reject 的 hunk 1（susfs_def.h include + SUS_MOUNT extern / CL_COPY_MNT_NS）
-2) 含 <trace/foo.h> 且本地存在 trace/foo.h 的目录补 ccflags-y += -I$(src)
-3) include/linux/bits.h 缺失时补 shim（4.9 内核没这个头）
-4) 清理 .rej
+R17 (OPPO Reno, sdm670, 4.9.337) nova 模式 SUSFS + vendor 树收尾修复，幂等。
 用法: python3 fix_nova_after_susfs.py <内核源码根目录>
+1) fs/namespace.c 补回被 reject 的 SUSFS hunk 1（susfs_def.h include + SUS_MOUNT extern / CL_COPY_MNT_NS）
+2) fs/proc/cmdline.c 重写为 SUSFS 集成版（patch --fuzz 把它插坏）
+3) 扫描裸名/<trace/x.h> include，同目录或 trace/ 下存在该头就给该目录 Makefile 补 ccflags-y += -I$(src)
+4) kernel/uifirst：drop workqueue.o（与 include/linux/uifirst 头 stub 重定义），补 -I$(src)
+5) techpack/audio/asoc/codecs 补 -Wno-unused-variable（wcd-mbhc-v2.c 未使用变量）
+6) include/linux/bits.h shim + 清 .rej
 """
 import glob
 import os
@@ -14,28 +16,11 @@ import sys
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 os.chdir(ROOT)
+SKIP = (".git", "Documentation", "tools", "scripts")
 
 
 def log(*a):
     print("  [NOVA-FIX]", *a)
-
-
-NS_INC = "\n".join([
-    "#ifdef CONFIG_KSU_SUSFS",
-    "#include <linux/susfs_def.h>",
-    "#endif // #ifdef CONFIG_KSU_SUSFS",
-])
-
-NS_BLOCK = "\n".join([
-    "",
-    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
-    "extern bool susfs_is_current_ksu_domain(void);",
-    "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;",
-    "",
-    "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */",
-    "",
-    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
-])
 
 
 def rd(p):
@@ -49,11 +34,29 @@ def wr(p, t):
 def insert_after(path, anchor, block):
     lines = rd(path).split("\n")
     for i, l in enumerate(lines):
-        if l.strip() == anchor:
+        if l.strip() == anchor.strip():
             lines[i + 1:i + 1] = block.split("\n")
             wr(path, "\n".join(lines))
             return True
     return False
+
+
+# ---------------- 1) fs/namespace.c ----------------
+NS_INC = "\n".join([
+    "#ifdef CONFIG_KSU_SUSFS",
+    "#include <linux/susfs_def.h>",
+    "#endif // #ifdef CONFIG_KSU_SUSFS",
+])
+NS_BLOCK = "\n".join([
+    "",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+    "extern bool susfs_is_current_ksu_domain(void);",
+    "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;",
+    "",
+    "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */",
+    "",
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+])
 
 
 def fix_namespace():
@@ -74,38 +77,129 @@ def fix_namespace():
         else:
             log("[!] internal.h 锚点未命中")
     txt = rd(p)
-    log("namespace.c 校验: susfs_def=%d define_CL_COPY=%d extern=%d" % (
-        txt.count("susfs_def.h"),
-        txt.count("#define CL_COPY_MNT_NS"),
+    log("namespace.c 校验: susfs_def=%d CL_COPY=%d extern=%d" % (
+        txt.count("susfs_def.h"), txt.count("#define CL_COPY_MNT_NS"),
         txt.count("extern bool susfs_is_current_ksu_domain")))
 
 
-TRACE_RE = re.compile(r"#\s*include\s*<trace/([A-Za-z0-9_.-]+)>")
+# ---------------- 2) fs/proc/cmdline.c ----------------
+CMDLINE_C = r'''#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+#include <linux/jump_label.h>
+extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+#endif
+
+static int cmdline_proc_show(struct seq_file *m, void *v)
+{
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+	if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+		susfs_spoof_cmdline_or_bootconfig(m);
+		seq_putc(m, '\n');
+		return 0;
+	}
+#endif
+	seq_printf(m, "%s\n", saved_command_line);
+	return 0;
+}
+
+static int cmdline_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cmdline_proc_show, NULL);
+}
+
+static const struct file_operations cmdline_proc_fops = {
+	.open		= cmdline_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init proc_cmdline_init(void)
+{
+	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+	return 0;
+}
+fs_initcall(proc_cmdline_init);
+'''
 
 
-def fix_trace_headers():
-    dirs = set()
+def fix_cmdline():
+    p = "fs/proc/cmdline.c"
+    wr(p, CMDLINE_C)
+    log("fs/proc/cmdline.c 已重写为 SUSFS 集成版")
+
+
+# ---------------- 3) 裸名 include -> -I$(src) ----------------
+INC_RE = re.compile(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]', re.M)
+
+
+def scan_dirs():
+    need = {}
     for dp, dns, fns in os.walk("."):
-        dns[:] = [d for d in dns if d not in (".git", "Documentation", "tools", "scripts")]
+        dns[:] = [d for d in dns if d not in SKIP]
         for fn in fns:
-            if not fn.endswith(".c"):
+            if not fn.endswith((".c", ".h")):
                 continue
             try:
                 txt = rd(os.path.join(dp, fn))
             except Exception:
                 continue
-            for m in TRACE_RE.finditer(txt):
-                if os.path.exists(os.path.join(dp, "trace", m.group(1))):
-                    dirs.add(dp)
-    for dp in sorted(dirs):
-        mk = os.path.join(dp, "Makefile")
-        if not os.path.exists(mk):
-            continue
-        t = rd(mk)
-        if "-I$(src)" in t:
-            continue
-        wr(mk, t.rstrip("\n") + "\nccflags-y += -I$(src)\n")
-        log("ccflags -I$(src) ->", dp)
+            for m in INC_RE.finditer(txt):
+                h = m.group(1)
+                base = h.split("/")[-1]
+                if (os.path.exists(os.path.join(dp, base)) or
+                        os.path.exists(os.path.join(dp, "trace", base))):
+                    need.setdefault(dp, set()).add(h)
+    return need
+
+
+def add_flag(dp, flag):
+    mk = os.path.join(dp, "Makefile")
+    if not os.path.exists(mk):
+        return False
+    t = rd(mk)
+    if flag in t:
+        return False
+    wr(mk, t.rstrip("\n") + "\nccflags-y += " + flag + "\n")
+    return True
+
+
+def fix_local_includes():
+    need = scan_dirs()
+    n = 0
+    for dp in sorted(need):
+        if add_flag(dp, "-I$(src)"):
+            n += 1
+            log("ccflags -I$(src) ->", dp, "(%d 个头)" % len(need[dp]))
+    log("补 -I$(src) 目录数:", n, "/ 命中目录", len(need))
+
+
+# ---------------- 4) kernel/uifirst ----------------
+def fix_uifirst():
+    mk = os.path.join("kernel", "uifirst", "Makefile")
+    if not os.path.exists(mk):
+        log("[!] kernel/uifirst/Makefile 不存在")
+        return
+    lines = rd(mk).split("\n")
+    keep = [l for l in lines if "uifirst_sched_workqueue.o" not in l]
+    if len(keep) != len(lines):
+        log("kernel/uifirst: 移除 uifirst_sched_workqueue.o")
+    t = "\n".join(keep).rstrip("\n")
+    if "-I$(src)" not in t:
+        t += "\nccflags-y += -I$(src)"
+    wr(mk, t + "\n")
+    log("kernel/uifirst/Makefile ->", " | ".join(x for x in t.split("\n") if x.strip())[:300])
+
+
+# ---------------- 5) techpack Werror 压掉 ----------------
+def fix_techpack():
+    mk = os.path.join("techpack", "audio", "asoc", "codecs", "Makefile")
+    if os.path.exists(mk) and add_flag("techpack/audio/asoc/codecs", "-Wno-unused-variable"):
+        log("techpack/audio/asoc/codecs: +-Wno-unused-variable")
 
 
 def shim_bits_h():
@@ -128,9 +222,12 @@ def clean_rej():
 
 
 def main():
-    print("[*] fix_nova_after_susfs.py ->", ROOT)
+    print("[*] fix_nova_after_susfs.py v2 ->", ROOT)
     fix_namespace()
-    fix_trace_headers()
+    fix_cmdline()
+    fix_local_includes()
+    fix_uifirst()
+    fix_techpack()
     shim_bits_h()
     clean_rej()
     print("[*] 完成")

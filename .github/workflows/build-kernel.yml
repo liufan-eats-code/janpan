@@ -193,6 +193,8 @@ jobs:
           echo "===== 错误汇总 ====="
           grep -nE "fatal error:|error:|Error [0-9]+|No rule to make target|undefined reference|No such file|recipe for target|Error:" $GITHUB_WORKSPACE/build.log \
             | sort -n -u | head -80
+          echo "===== 未定义符号(去重) ====="
+          grep -oE "undefined reference to .[^']+." $GITHUB_WORKSPACE/build.log | sed "s/undefined reference to //" | sort -u | head -60 || true
           echo "===== make exit=$ret ====="
           exit $ret
 

@@ -259,8 +259,47 @@ def clean_rej():
     log("rm .rej:", n)
 
 
+
+# ---------------- 6) OPPO/oplus 缺失符号垫片 (链接期 undefined reference) ----------------
+CI_NOVA = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nova"))
+PROJ_HDR = "#include <soc/oplus/system/oplus_project.h>"
+
+
+def install_oplus_shim():
+    dst_dir = os.path.join("drivers", "soc", "oplus")
+    if not os.path.isdir(dst_dir):
+        log("[!] drivers/soc/oplus 不存在")
+        return
+    mk = os.path.join(dst_dir, "Makefile")
+    src_c = os.path.join(CI_NOVA, "oplus_project_qcom.c")
+    src_shim = os.path.join(CI_NOVA, "oplus_r17_shim.c")
+    if os.path.exists(src_c):
+        t = rd(src_c)
+        head = t.split(PROJ_HDR)[0]
+        if "CONFIG_OPLUS_SYSTEM_KERNEL_QCOM" not in head:
+            t = "#ifndef CONFIG_OPLUS_SYSTEM_KERNEL_QCOM\n#define CONFIG_OPLUS_SYSTEM_KERNEL_QCOM 1\n#endif\n" + t
+        wr(os.path.join(dst_dir, "oplus_project.c"), t)
+        log("drivers/soc/oplus/oplus_project.c <- ci/nova/oplus_project_qcom.c (%d bytes)" % len(t))
+    else:
+        log("[!] ci/nova/oplus_project_qcom.c 缺失")
+    if os.path.exists(src_shim):
+        wr(os.path.join(dst_dir, "oplus_r17_shim.c"), rd(src_shim))
+        log("drivers/soc/oplus/oplus_r17_shim.c installed")
+    else:
+        log("[!] ci/nova/oplus_r17_shim.c 缺失")
+    t = rd(mk)
+    add = []
+    for o in ("oplus_project.o", "oplus_r17_shim.o"):
+        if o not in t:
+            add.append("obj-y     +=  " + o)
+    if add:
+        wr(mk, t.rstrip("\n") + "\n" + "\n".join(add) + "\n")
+        log("drivers/soc/oplus/Makefile += " + " ".join(x.split()[-1] for x in add))
+    log("oplus Makefile 末尾:", " | ".join([x for x in rd(mk).split("\n") if x.strip()][-4:]))
+
+
 def main():
-    print("[*] fix_nova_after_susfs.py v4 ->", ROOT)
+    print("[*] fix_nova_after_susfs.py v5 ->", ROOT)
     fix_namespace()
     fix_cmdline()
     fix_local_includes()
@@ -268,6 +307,7 @@ def main():
     fix_uifirst()
     fix_techpack()
     shim_bits_h()
+    install_oplus_shim()
     clean_rej()
     print("[*] 完成")
 

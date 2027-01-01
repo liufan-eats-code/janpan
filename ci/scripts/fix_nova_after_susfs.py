@@ -218,6 +218,28 @@ def fix_techpack():
     log("wcd-mbhc-v2.c: +(void)is_pa_on / (void)fsm_en")
 
 
+def fix_makefile_build():
+    # 全局兜底：每目录编译时把自身目录/自身 include/trace 加进搜索路径
+    # （vendor 树大量 <foo.h> / <function/bar.h> / <trace/baz.h> 裸名 include，且子 Makefile 常用 ccflags-y := 覆盖）
+    p = os.path.join("scripts", "Makefile.build")
+    if not os.path.exists(p):
+        log("[!] scripts/Makefile.build 不存在")
+        return
+    t = rd(p)
+    mark = "# [NOVA-FIX] per-dir self include"
+    if mark in t:
+        return
+    lines = t.split("\n")
+    for i, l in enumerate(lines):
+        if l.strip() == "include $(kbuild-file)":
+            lines[i + 1:i + 1] = [mark,
+                "ccflags-y += -I$(src) -I$(src)/include -I$(src)/trace -I$(src)/inc"]
+            wr(p, "\n".join(lines))
+            log("scripts/Makefile.build: +per-dir -I$(src) ...")
+            return
+    log("[!] scripts/Makefile.build 锚点未命中")
+
+
 def shim_bits_h():
     p = "include/linux/bits.h"
     if os.path.exists(p):
@@ -238,10 +260,11 @@ def clean_rej():
 
 
 def main():
-    print("[*] fix_nova_after_susfs.py v3 ->", ROOT)
+    print("[*] fix_nova_after_susfs.py v4 ->", ROOT)
     fix_namespace()
     fix_cmdline()
     fix_local_includes()
+    fix_makefile_build()
     fix_uifirst()
     fix_techpack()
     shim_bits_h()

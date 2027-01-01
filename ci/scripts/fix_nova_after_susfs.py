@@ -158,14 +158,19 @@ def scan_dirs():
 
 
 def add_flag(dp, flag):
-    mk = os.path.join(dp, "Makefile")
-    if not os.path.exists(mk):
-        return False
-    t = rd(mk)
-    if flag in t:
-        return False
-    wr(mk, t.rstrip("\n") + "\nccflags-y += " + flag + "\n")
-    return True
+    # kbuild Makefile 末尾常有续行反斜杠，标志必须前置插入
+    for name in ("Makefile", "Kbuild"):
+        mk = os.path.join(dp, name)
+        if not os.path.exists(mk):
+            continue
+        t = rd(mk)
+        if re.search(r"-I\$\(src\)|-I\$\(srctree\)", t) and flag.startswith("-I"):
+            return None
+        if flag in t:
+            return None
+        wr(mk, "ccflags-y += " + flag + "\n" + t)
+        return name
+    return None
 
 
 def fix_local_includes():
@@ -197,9 +202,20 @@ def fix_uifirst():
 
 # ---------------- 5) techpack Werror 压掉 ----------------
 def fix_techpack():
-    mk = os.path.join("techpack", "audio", "asoc", "codecs", "Makefile")
-    if os.path.exists(mk) and add_flag("techpack/audio/asoc/codecs", "-Wno-unused-variable"):
-        log("techpack/audio/asoc/codecs: +-Wno-unused-variable")
+    p = os.path.join("techpack", "audio", "asoc", "codecs", "wcd-mbhc-v2.c")
+    if not os.path.exists(p):
+        log("[!] wcd-mbhc-v2.c 不存在")
+        return
+    t = rd(p)
+    if "(void)is_pa_on;" in t:
+        return
+    m = re.search(r"([ \t]*bool is_pa_on = false;\n[ \t]*u8 fsm_en = 0;\n)", t)
+    if not m:
+        log("[!] wcd-mbhc-v2.c 变量声明锚点未命中")
+        return
+    t = t[:m.end()] + "\t(void)is_pa_on;\n\t(void)fsm_en;\n" + t[m.end():]
+    wr(p, t)
+    log("wcd-mbhc-v2.c: +(void)is_pa_on / (void)fsm_en")
 
 
 def shim_bits_h():
@@ -222,7 +238,7 @@ def clean_rej():
 
 
 def main():
-    print("[*] fix_nova_after_susfs.py v2 ->", ROOT)
+    print("[*] fix_nova_after_susfs.py v3 ->", ROOT)
     fix_namespace()
     fix_cmdline()
     fix_local_includes()

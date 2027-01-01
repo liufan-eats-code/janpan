@@ -191,8 +191,8 @@ jobs:
           make -k -j$(nproc) > $GITHUB_WORKSPACE/build.log 2>&1 || ret=$?
           tail -60 $GITHUB_WORKSPACE/build.log
           echo "===== 错误汇总 ====="
-          grep -nE "fatal error:|error:|Error [0-9]+" $GITHUB_WORKSPACE/build.log \
-            | sort -n -u | head -40
+          grep -nE "fatal error:|error:|Error [0-9]+|No rule to make target|undefined reference|No such file|recipe for target|Error:" $GITHUB_WORKSPACE/build.log \
+            | sort -n -u | head -80
           echo "===== make exit=$ret ====="
           exit $ret
 

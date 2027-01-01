@@ -11,6 +11,7 @@ on:
         options:
           - stock
           - ksunext
+          - nova
 
 jobs:
   build:
@@ -117,6 +118,173 @@ jobs:
       - name: "[KSU] 注入 hook"
         if: inputs.mode == 'ksunext'
         run: python3 self/ci/scripts/inject_hooks.py kernel
+
+      # ================= 仅 nova (SukiSU Non-GKI builtin + SUSFS) =================
+      - name: "[NOVA] 应用 SUSFS 4.9 补丁"
+        if: inputs.mode == 'nova'
+        working-directory: kernel
+        run: |
+          git config --global user.email ci@example.com
+          git config --global user.name CI
+          cp ../self/ci/susfs/susfs_patch_to_4.9.patch ../susfs.patch
+          if git apply -3 ../susfs.patch; then
+            echo "[+] SUSFS 4.9 patch 已通过 3-way 应用"
+          else
+            echo "[!] git apply -3 失败，改用 patch -p1 --fuzz=3"
+            patch -p1 --forward --fuzz=3 < ../susfs.patch || true
+            echo "--- .rej 清单 ---"
+            find . -name '*.rej' | sort | head -40
+            echo "--- .rej 数量: $(find . -name '*.rej' | wc -l) ---"
+            find . -name '*.rej' -delete
+            find . -name '*.orig' -delete
+          fi
+          ls -la fs/susfs.c include/linux/susfs_def.h
+
+      - name: "[NOVA] 安装 SukiSU_Non-GKI (builtin)"
+        if: inputs.mode == 'nova'
+        working-directory: kernel
+        run: |
+          set -e
+          curl -LSs https://raw.githubusercontent.com/xiziya/SukiSU_Non-GKI/builtin/kernel/setup.sh | sh
+          ls -la drivers/kernelsu | head
+          grep -n kernelsu drivers/Makefile drivers/Kconfig
+
+      - name: "[NOVA] 注入 SukiSU/SUSFS inline hook"
+        if: inputs.mode == 'nova'
+        working-directory: kernel
+        run: |
+          set -e
+          bash ../self/ci/susfs/susfs_inline_hook_patches.sh 2>&1 | tail -60
+          # Non-GKI 端口的 ksu_handle_sys_read 是 3 参：(fd, char __user **buf, size_t *count)
+          sed -i 's/ksu_handle_sys_read(unsigned int fd);/ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);/' fs/read_write.c
+          sed -i 's/ksu_handle_sys_read(fd);/ksu_handle_sys_read(fd, \&buf, \&count);/' fs/read_write.c
+          echo "=== 注入后确认 ==="
+          grep -n 'ksu_handle' fs/read_write.c | head
+
+      - name: "[NOVA] 应用 KSU/SUSFS 配置"
+        if: inputs.mode == 'nova'
+        working-directory: kernel
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=$GITHUB_WORKSPACE/tc/bin/aarch64-linux-android-
+          sed -i '/^# CONFIG_KSU_SUSFS is not set$/d' .config
+          grep -q '^CONFIG_KSU=y      - name: 编译内核
+        working-directory: kernel
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=$GITHUB_WORKSPACE/tc/bin/aarch64-linux-android-
+          export USE_CCACHE=1 CCACHE_DIR=$GITHUB_WORKSPACE/.ccache
+          ret=0
+          make -k -j$(nproc) > $GITHUB_WORKSPACE/build.log 2>&1 || ret=$?
+          tail -60 $GITHUB_WORKSPACE/build.log
+          echo "===== 错误汇总 ====="
+          grep -nE "fatal error:|error:|Error [0-9]+" $GITHUB_WORKSPACE/build.log \
+            | sort -n -u | head -40
+          echo "===== make exit=$ret ====="
+          exit $ret
+
+      - name: 收集产物
+        run: |
+          set -e
+          mkdir -p out
+          ok=0
+          for f in kernel/arch/arm64/boot/Image.gz-dtb \
+                   kernel/arch/arm64/boot/Image.gz \
+                   kernel/arch/arm64/boot/Image-dtb \
+                   kernel/arch/arm64/boot/Image ; do
+            [ -f "$f" ] && cp "$f" out/ && echo "[+] $f" && ok=1
+          done
+          cp kernel/.config out/config.txt
+          [ -f build.log ] && cp build.log out/build.log || true
+          ls -la out/
+          [ "$ok" -eq 1 ] || { echo "::error::未生成内核镜像"; exit 1; }
+
+      - name: 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: r17-reno-${{ inputs.mode }}
+          path: out/
+          retention-days: 30
+ .config || echo 'CONFIG_KSU=y' >> .config
+          grep -q '^CONFIG_KALLSYMS=y      - name: 编译内核
+        working-directory: kernel
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=$GITHUB_WORKSPACE/tc/bin/aarch64-linux-android-
+          export USE_CCACHE=1 CCACHE_DIR=$GITHUB_WORKSPACE/.ccache
+          ret=0
+          make -k -j$(nproc) > $GITHUB_WORKSPACE/build.log 2>&1 || ret=$?
+          tail -60 $GITHUB_WORKSPACE/build.log
+          echo "===== 错误汇总 ====="
+          grep -nE "fatal error:|error:|Error [0-9]+" $GITHUB_WORKSPACE/build.log \
+            | sort -n -u | head -40
+          echo "===== make exit=$ret ====="
+          exit $ret
+
+      - name: 收集产物
+        run: |
+          set -e
+          mkdir -p out
+          ok=0
+          for f in kernel/arch/arm64/boot/Image.gz-dtb \
+                   kernel/arch/arm64/boot/Image.gz \
+                   kernel/arch/arm64/boot/Image-dtb \
+                   kernel/arch/arm64/boot/Image ; do
+            [ -f "$f" ] && cp "$f" out/ && echo "[+] $f" && ok=1
+          done
+          cp kernel/.config out/config.txt
+          [ -f build.log ] && cp build.log out/build.log || true
+          ls -la out/
+          [ "$ok" -eq 1 ] || { echo "::error::未生成内核镜像"; exit 1; }
+
+      - name: 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: r17-reno-${{ inputs.mode }}
+          path: out/
+          retention-days: 30
+ .config || echo 'CONFIG_KALLSYMS=y' >> .config
+          grep -q '^CONFIG_KALLSYMS_ALL=y      - name: 编译内核
+        working-directory: kernel
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=$GITHUB_WORKSPACE/tc/bin/aarch64-linux-android-
+          export USE_CCACHE=1 CCACHE_DIR=$GITHUB_WORKSPACE/.ccache
+          ret=0
+          make -k -j$(nproc) > $GITHUB_WORKSPACE/build.log 2>&1 || ret=$?
+          tail -60 $GITHUB_WORKSPACE/build.log
+          echo "===== 错误汇总 ====="
+          grep -nE "fatal error:|error:|Error [0-9]+" $GITHUB_WORKSPACE/build.log \
+            | sort -n -u | head -40
+          echo "===== make exit=$ret ====="
+          exit $ret
+
+      - name: 收集产物
+        run: |
+          set -e
+          mkdir -p out
+          ok=0
+          for f in kernel/arch/arm64/boot/Image.gz-dtb \
+                   kernel/arch/arm64/boot/Image.gz \
+                   kernel/arch/arm64/boot/Image-dtb \
+                   kernel/arch/arm64/boot/Image ; do
+            [ -f "$f" ] && cp "$f" out/ && echo "[+] $f" && ok=1
+          done
+          cp kernel/.config out/config.txt
+          [ -f build.log ] && cp build.log out/build.log || true
+          ls -la out/
+          [ "$ok" -eq 1 ] || { echo "::error::未生成内核镜像"; exit 1; }
+
+      - name: 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: r17-reno-${{ inputs.mode }}
+          path: out/
+          retention-days: 30
+ .config || echo 'CONFIG_KALLSYMS_ALL=y' >> .config
+          make olddefconfig
+          echo "=== KSU/SUSFS 配置结果 ==="
+          grep -nE 'CONFIG_KSU|CONFIG_KALLSYMS|THREAD_INFO_IN_TASK|CONFIG_KPM' .config | head -40
 
       # ================= 编译 =================
       - name: 编译内核
